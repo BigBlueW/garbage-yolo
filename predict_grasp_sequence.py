@@ -15,6 +15,8 @@ from grasp_sequence import (
 )
 from grasp_order import read_yolo_objects
 from order_pair_model import load_pair_model, predict_bidirectional_decision
+from depth_order import load_depth_input, depth_evidence, refine_depth_order
+from surface_grasp import CameraIntrinsics
 
 
 def parse_args():
@@ -28,7 +30,7 @@ def parse_args():
     parser.add_argument("--dataset", default="robotic-garbage-obb")
     parser.add_argument("--split", choices=("train", "val", "test"), default="test")
     parser.add_argument("--detector", default="best.pt")
-    parser.add_argument("--order-model", default="order_runs/order_model_best.pt")
+    parser.add_argument("--order-model", default="order_model.pt")
     parser.add_argument("--det-conf", type=float, default=0.25)
     parser.add_argument("--relation-conf", type=float, default=0.80)
     parser.add_argument("--uncertain-risk-floor", type=float, default=0.45,
@@ -37,6 +39,10 @@ def parse_args():
                         help="Disable soft risk ordering from low-confidence directional agreement")
     parser.add_argument("--show-uncertain", action="store_true",
                         help="Draw diagnostic gray pair lines; hidden by default because they are not relations")
+    parser.add_argument("--no-depth-order", action="store_true", help="Keep the original RGB ranking")
+    parser.add_argument("--depth", help="Aligned raw uint16 millimetre .npy; otherwise auto-discover")
+    for name in ("fx", "fy", "cx", "cy"):
+        parser.add_argument("--" + name, type=float, help="Explicit calibrated intrinsics; supply all four")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--output", help="Preview path; defaults beside source image")
     parser.add_argument("--json", dest="json_path", help="Optional machine-readable output path")
@@ -126,6 +132,17 @@ def main():
         risk_inputs, args.uncertain_risk_floor,
     )
     ranked, layers = complete_sequence(objects, edges, image.shape, uncertainty_risk)
+    depth_report = {'status': 'disabled', 'reordered': False}
+    if not args.no_depth_order and not args.annotated:
+        values = (args.fx, args.fy, args.cx, args.cy)
+        if any(v is not None for v in values) and not all(v is not None for v in values):
+            raise ValueError("Depth calibration requires all of --fx --fy --cx --cy")
+        intr = CameraIntrinsics(*values) if all(v is not None for v in values) else None
+        depth, intr, depth_input = load_depth_input(
+            source_path, image.shape, depth_path=args.depth, intrinsics=intr)
+        depth_report = depth_evidence(objects, depth, intr, image.shape)
+        ranked = refine_depth_order(ranked, depth_report)
+        depth_report['input'] = depth_input
     shown = ranked[:1] if args.next_only else ranked
     print("NEXT GRASP (closed-loop authoritative):")
     first = ranked[0]
@@ -148,6 +165,7 @@ def main():
         raise OSError(f"Cannot write {output}")
     payload = {
         "source": str(source_path),
+        "depth_order": depth_report,
         "order_source": order_source,
         "next_object_id": first.object_id,
         "sequence": [item.__dict__ for item in ranked],
@@ -166,6 +184,7 @@ def main():
     if uncertain:
         visibility = "shown as gray diagnostics" if args.show_uncertain else "hidden; details remain in JSON"
         print(f"uncertain_pairs={len(uncertain)} ({visibility})")
+    print(f"depth_order={depth_report['status']} reordered={depth_report['reordered']}")
     print(f"preview={output}")
 
 

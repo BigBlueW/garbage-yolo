@@ -143,3 +143,69 @@ python evaluate_order_model.py --model order_runs/order_model_tiny_fixed30.pt --
 ## 授權聲明 (License)
 - 本專案程式碼採用 [MIT License](LICENSE) 授權。
 - 資料集採用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 授權（詳見 Hugging Face [`robotic-garbage-obb`](https://huggingface.co/datasets/0326BlueW/robotic-garbage-obb)）。
+
+## 本地實驗：深度輔助順序（不重新訓練）
+
+`Depth Order (experimental)` 已接到 `test_gui.py`，預設開啟，可隨時關閉比較 RGB 結果。
+這是 **同層排序的幾何輔助**：不修改 `best.pt` / `order_model.pt`，不新增、刪除或反轉
+RGB 模型接受的依賴邊，也不改變層級。它不能修正已經判反的 RGB 先後關係，也不是
+夾爪避碰或可執行性判定。本次修改只在此桌面儲存庫，未同步到 Recycle_Robot。
+
+處理方式：
+
+1. 讀取原始 aligned depth（`uint16`，mm）及該張圖的內參，拒絕尺寸不符或有明確時間差的配對。
+2. 排除所有 OBB 區域後擬合桌面，檢查平面支持率、方向與量測雜訊。
+3. 每個物體只使用侵蝕後、**不與其他 OBB 共用**的可見像素；檢查像素數、有效率、表面混雜程度。
+   上層完全落在下層框內時，無法獨立歸屬的區域視為未知，不把同一塊上表面算給兩個物體。
+4. 保留 RGB 的層級與 soft-risk 優先度。同組候選都有可靠量測，且高度區間有明顯間隔時，
+   才優先較高表面；無法區分者維持 RGB 次序。任一候選量測未知，整組保留原排序。
+
+GUI 顯示可靠物體數與是否重排；`ready` 只表示桌面估計通過，不代表每個物體都可靠。
+若出現 `missing_depth` / `missing_intrinsics` 等訊息，使用的是原本 RGB 排序，不是假設深度為零。
+Top Surface 是原本的抓取表面預覽，與 Depth Order 分開控制。
+
+支援的資料配置：
+
+- 拍照格式：`0001_color.png` + `0001_depth.npy` + `0001_info.json`。
+- 資料集格式：`test/images/<stem>.png` + `test/depth/<stem>.npy` +
+  `test/metadata/<stem>.capture.json`（也接受 `<stem>.json`）。
+- 內參可來自 metadata 的 `intrinsics: {fx, fy, cx, cy}` 或 `camera_info.k`。
+- GUI 若要明確覆蓋內參，請同時傳入 `--fx --fy --cx --cy`；未完整提供時，深度排序只使用 metadata。
+  舊版 920 像素預設仍供原本預覽使用，**不拿來冒充深度排序的校正值**。
+- JET 圖只供顯示，絕不作為深度量測。
+
+目前本地 `.venv` 已建立，GUI 啟動方式：
+
+```bash
+cd ~/Desktop/garbage-yolo
+.venv/bin/python test_gui.py
+```
+
+按 **Select Image File** 選取有配對深度與內參的照片，保持 **Grasp Order** 與
+**Depth Order (experimental)** 開啟。側欄可捲動。若沒有相片，資料集子模組需要另外下載；
+本次未自動下載完整資料集。
+
+命令列會自動尋找配對深度，也可明確指定（內參仍需 metadata 或四個校正參數）：
+
+```bash
+.venv/bin/python predict_grasp_sequence.py --image /path/to/image.png --json order_runs/depth_plan.json
+.venv/bin/python predict_grasp_sequence.py --image /path/to/image.png --no-depth-order
+.venv/bin/python predict_grasp_sequence.py --image /path/to/image.png --depth /path/to/depth.npy \
+  --fx 912.93 --fy 913.17 --cx 643.40 --cy 376.50 --json order_runs/depth_plan.json
+```
+
+上面的數值僅為格式示例，必須換成該相機、解析度實際的內參。JSON 的 `depth_order` 包含
+每個物體的判斷原因、量測品質與是否改變排序；`--annotated` 人工答案模式不啟用深度重排。
+
+評估時預設保留 RGB 基線；加 `--depth-order` 做對照：
+
+```bash
+.venv/bin/python evaluate_order_model.py --model order_model.pt --dataset /path/to/dataset --split test
+.venv/bin/python evaluate_order_model.py --model order_model.pt --dataset /path/to/dataset --split test \
+  --depth-order --details-json order_runs/depth_evaluation.json
+.venv/bin/python -m pytest -q tests
+```
+
+門檻是初始工程設定：背景至少 3000 點、物體獨占區至少 80 點且佔框 20%、有效深度至少 70%；
+物體表面 MAD 不超過 8 mm、P90−P10 不超過 25 mm；高度差需超過雙方不確定區間再加 12 mm。
+這些不是相機精度保證，需用獨立的現場 RGB-D 場景驗證，不應為了讓畫面變動而降低門檻。

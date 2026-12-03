@@ -14,6 +14,7 @@ from torch import nn
 from grasp_sequence import (
     SceneObject, complete_sequence, make_acyclic_edges, uncertain_incoming_risks,
 )
+from surface_grasp import CameraIntrinsics
 
 
 PAIR_CLASSES = ("A_before_B", "B_before_A", "no_relation")
@@ -205,13 +206,18 @@ def predict_grasp_plan(
     image_size: int,
     device: torch.device,
     threshold: float = 0.80,
+    *,
+    depth_mm: np.ndarray | None = None,
+    intrinsics: CameraIntrinsics | None = None,
+    depth_diagnostics: dict | None = None,
 ) -> tuple[list[int], list[int]]:
     """Return per-box ``(layer, rank)`` lists in detection order.
 
     Each box is ``(class_id, 4x2 pixel corners[, detector_confidence])``.
     The relation graph determines the layer.  Existing safety and uncertainty
     tie-breaks determine a unique rank inside each layer, so rank 1 is the
-    authoritative next grasp for the current frame.
+    authoritative next grasp for the current frame. Optional calibrated depth
+    only breaks same-layer, same-RGB-risk ties; it never changes graph edges.
     """
     objects = []
     for object_id, box in enumerate(boxes):
@@ -237,6 +243,13 @@ def predict_grasp_plan(
     accepted, _ = make_acyclic_edges(len(objects), candidates)
     risk_by_id = uncertain_incoming_risks(uncertain)
     ranked, layer_groups = complete_sequence(objects, accepted, image.shape, risk_by_id)
+    if depth_mm is not None or depth_diagnostics is not None:
+        from depth_order import depth_evidence, refine_depth_order
+        evidence = depth_evidence(objects, depth_mm, intrinsics, image.shape)
+        ranked = refine_depth_order(ranked, evidence)
+        if depth_diagnostics is not None:
+            depth_diagnostics.clear()
+            depth_diagnostics.update(evidence)
     layer_of = [0] * len(objects)
     for number, layer in enumerate(layer_groups, start=1):
         for index in layer:
@@ -255,9 +268,15 @@ def predict_layers(
     image_size: int,
     device: torch.device,
     threshold: float = 0.80,
+    *,
+    depth_mm: np.ndarray | None = None,
+    intrinsics: CameraIntrinsics | None = None,
+    depth_diagnostics: dict | None = None,
 ) -> list[int]:
     """Backward-compatible layer-only interface."""
-    layers, _ = predict_grasp_plan(model, image, boxes, image_size, device, threshold)
+    layers, _ = predict_grasp_plan(
+        model, image, boxes, image_size, device, threshold,
+        depth_mm=depth_mm, intrinsics=intrinsics, depth_diagnostics=depth_diagnostics)
     return layers
 
 

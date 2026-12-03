@@ -13,14 +13,15 @@ from ultralytics import YOLO
 from label_overlay import draw_labels, grasp_order_color
 from order_pair_model import load_pair_model, predict_grasp_plan
 from surface_grasp import CameraIntrinsics, prepare_scene, refine_grasp
+from depth_order import load_depth_input
 import argparse
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Garbage Classification Inference Engine")
     parser.add_argument("--path", type=str, default="robotic-garbage-obb/test/images", help="Path to the test images directory")
     # D415 相機內參預設值（1280x720）；要精確時以 ROS camera_info 為准，用下面幾支覆蓋
-    parser.add_argument("--fx", type=float, default=920.0, help="相機內參 fx（像素）")
-    parser.add_argument("--fy", type=float, default=920.0, help="相機內參 fy（像素）")
+    parser.add_argument("--fx", type=float, default=None, help="相機內參 fx（像素）")
+    parser.add_argument("--fy", type=float, default=None, help="相機內參 fy（像素）")
     parser.add_argument("--cx", type=float, default=None, help="主點 cx（像素，預設=影像寬/2）")
     parser.add_argument("--cy", type=float, default=None, help="主點 cy（像素，預設=影像高/2）")
     return parser.parse_args()
@@ -113,18 +114,13 @@ def apply_agnostic_nms(boxes_list, iou_thresh=0.40):
     return kept
 
 def load_depth_mm(image_path: str) -> np.ndarray | None:
-    """找同 stem 的原始 uint16 depth (mm)，供 hover 反投影使用。找法與 find_depth_for 一致（只取 .npy）。"""
-    d = os.path.dirname(os.path.abspath(image_path))
-    stem = os.path.splitext(os.path.basename(image_path))[0]
-    if stem.endswith("_color"):
-        stem = stem[: -len("_color")]
-    npy_path = os.path.join(d, f"{stem}_depth.npy")
-    if not os.path.exists(npy_path):
+    """讀取 raw depth；支援 captures 和 dataset 的 images/depth 分目錄。"""
+    image = cv2.imread(image_path)
+    if image is None:
         return None
-    depth_mm = np.load(npy_path)
-    if isinstance(depth_mm, np.ndarray) and depth_mm.dtype == np.uint16:
-        return depth_mm
-    return None
+    depth, _, _ = load_depth_input(image_path, image.shape)
+    return depth
+
 
 def backproject_px(u: float, v: float, depth_mm: int | float, fx: float, fy: float, cx: float, cy: float) -> tuple[float, float, float]:
     """針孔反投影：像素 + 深度(mm) → 相機座標 (x, y, z)，单位 mm。公式與 robot_utils.pose_estimator 一致。"""
@@ -203,9 +199,9 @@ class App(ctk.CTk):
         self.grid_rowconfigure(0, weight=1)
 
         # --- Sidebar Frame ---
-        self.sidebar_frame = ctk.CTkFrame(self, width=280, corner_radius=0)
+        self.sidebar_frame = ctk.CTkScrollableFrame(self, width=280, corner_radius=0)
         self.sidebar_frame.grid(row=0, column=0, sticky="nsew")
-        self.sidebar_frame.grid_rowconfigure(15, weight=1)
+        self.sidebar_frame.grid_columnconfigure(0, weight=1)
 
         self.logo_label = ctk.CTkLabel(
             self.sidebar_frame, 
@@ -234,6 +230,8 @@ class App(ctk.CTk):
             values=sorted(self._folder_display_to_path.keys()),
             command=self.on_folder_change,
             font=ctk.CTkFont(size=12),
+            width=240,
+            dynamic_resizing=False,
         )
         # 預設選 --path 指向的資料夾；否則選 custom_dataset 根
         default_display = (
@@ -328,6 +326,15 @@ class App(ctk.CTk):
         self.surface_switch.select()
         self.surface_switch.grid(row=11, column=0, padx=20, pady=(5, 15), sticky="w")
 
+        self.depth_order_switch = ctk.CTkSwitch(
+            self.sidebar_frame, text="Depth Order (experimental)", command=self.run_inference)
+        self.depth_order_switch.select()
+        self.depth_order_switch.grid(row=12, column=0, padx=20, pady=(5, 5), sticky="w")
+        self.depth_order_label = ctk.CTkLabel(
+            self.sidebar_frame, text="Depth order: waiting for image", wraplength=200,
+            justify="left", font=ctk.CTkFont(size=11))
+        self.depth_order_label.grid(row=13, column=0, padx=20, pady=(0, 10), sticky="w")
+
         self.load_btn = ctk.CTkButton(
             self.sidebar_frame, 
             text="Load Random Image", 
@@ -335,7 +342,7 @@ class App(ctk.CTk):
             height=36,
             font=ctk.CTkFont(size=14, weight="bold")
         )
-        self.load_btn.grid(row=12, column=0, padx=20, pady=(5, 5))
+        self.load_btn.grid(row=14, column=0, padx=20, pady=(5, 5))
 
         self.select_btn = ctk.CTkButton(
             self.sidebar_frame, 
@@ -346,11 +353,11 @@ class App(ctk.CTk):
             hover_color="#326ba3",
             font=ctk.CTkFont(size=14, weight="bold")
         )
-        self.select_btn.grid(row=13, column=0, padx=20, pady=(5, 10))
+        self.select_btn.grid(row=15, column=0, padx=20, pady=(5, 10))
 
         # Legend Box
         self.legend_frame = ctk.CTkFrame(self.sidebar_frame, fg_color="transparent")
-        self.legend_frame.grid(row=14, column=0, padx=20, pady=10, sticky="w")
+        self.legend_frame.grid(row=16, column=0, padx=20, pady=10, sticky="w")
         
         legend_items = [
             ("Plastic", "#2ecc71"),
@@ -468,11 +475,18 @@ class App(ctk.CTk):
         h = self.raw_image_bgr.shape[0] if self.raw_image_bgr is not None else 720
         cx = args.cx if args.cx is not None else w / 2.0
         cy = args.cy if args.cy is not None else h / 2.0
-        return (args.fx, args.fy, cx, cy)
+        calibrated = getattr(self, '_depth_intrinsics', None)
+        if calibrated is not None:
+            return (calibrated.fx, calibrated.fy, calibrated.cx, calibrated.cy)
+        return (args.fx if args.fx is not None else 920.0,
+                args.fy if args.fy is not None else 920.0, cx, cy)
 
     def find_depth_for(self, image_path: str) -> np.ndarray | None:
         """找同 stem 的 depth：優先 {stem}_depth.npy（uint16 mm），回退 {stem}_depth_jet.png。
         支援 capture_dataset.py 的命名（NNNN_color.png 配 NNNN_depth.{npy,png}_jet）"""
+        raw_depth = load_depth_mm(image_path)
+        if raw_depth is not None:
+            return depth_to_jet_display(raw_depth)
         d = os.path.dirname(os.path.abspath(image_path))
         stem = os.path.splitext(os.path.basename(image_path))[0]
         candidates = [stem]
@@ -593,11 +607,13 @@ class App(ctk.CTk):
         self._boxes_list = boxes_list
         self._metric_info = {}
         self._depth_mm_current = None
+        self._depth_intrinsics = None
+        depth_input = {'status': 'missing_depth'}
         if self.current_image_path:
-            dimg_h, dimg_w = self.raw_image_bgr.shape[:2]
-            depth_mm = load_depth_mm(self.current_image_path)
-            if depth_mm is not None and depth_mm.shape[:2] == (dimg_h, dimg_w):
-                self._depth_mm_current = depth_mm
+            explicit = (CameraIntrinsics(args.fx, args.fy, args.cx, args.cy)
+                        if all(v is not None for v in (args.fx, args.fy, args.cx, args.cy)) else None)
+            self._depth_mm_current, self._depth_intrinsics, depth_input = load_depth_input(
+                self.current_image_path, self.raw_image_bgr.shape, intrinsics=explicit)
         if boxes_list:
             for i, b in enumerate(boxes_list):
                 self._metric_info[i] = box_metric_info(b, self._depth_mm_current, *self._intrinsics())
@@ -605,6 +621,8 @@ class App(ctk.CTk):
         # 3c. 抓取順序：每框的層級與同層安全排序（rank 1＝下一個夾）
         layers = None
         ranks = None
+        self._depth_order_report = {}
+        use_depth = self.depth_order_switch.get() == 1
         if self.order_switch.get() == 1 and self.order_model is not None and boxes_list:
             layers, ranks = predict_grasp_plan(
                 self.order_model,
@@ -612,7 +630,23 @@ class App(ctk.CTk):
                 [(b['cls'], b['pts'], b['conf']) for b in boxes_list],
                 self.order_image_size,
                 self.order_device,
+                depth_mm=self._depth_mm_current if use_depth else None,
+                intrinsics=self._depth_intrinsics if use_depth else None,
+                depth_diagnostics=self._depth_order_report if use_depth else None,
             )
+        if not use_depth:
+            message = "Depth order: OFF (RGB)"
+        elif layers is None:
+            message = "Depth order: enable Grasp Order / detect objects"
+        elif self._depth_order_report.get('status') == 'ready':
+            evidence = self._depth_order_report['objects']
+            valid = sum(v['status'] == 'reliable' for v in evidence.values())
+            action = 'reordered peers' if self._depth_order_report['reordered'] else 'kept RGB order'
+            message = f"Depth: {valid}/{len(evidence)} reliable; {action}"
+        else:
+            reason = depth_input['status'] if depth_input['status'] != 'ready' else self._depth_order_report.get('status')
+            message = f"RGB order retained: {reason}"
+        self.depth_order_label.configure(text=message)
 
         # 3d. 點雲上表面（與 rqt「點雲夾取點」同一套 surface_grasp）
         surfaces = None

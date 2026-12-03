@@ -16,6 +16,7 @@ from grasp_sequence import complete_sequence, make_acyclic_edges, scene_from_yol
 from order_pair_data import OrderPairDataset, build_pair_samples, transitive_relations
 from order_pair_model import PAIR_CLASSES, load_pair_model, predict_bidirectional_decision
 from train_order_model import metrics
+from depth_order import load_depth_input, depth_evidence, refine_depth_order
 
 
 def parse_args():
@@ -27,6 +28,7 @@ def parse_args():
     parser.add_argument("--relation-conf", type=float, default=0.80)
     parser.add_argument("--uncertain-risk-floor", type=float, default=0.45)
     parser.add_argument("--no-uncertain-risk", action="store_true")
+    parser.add_argument("--depth-order", action="store_true", help="Evaluate conservative calibrated-depth tie-breaks")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--details-json", help="Optional path for per-image diagnostics, including unsafe first picks")
     return parser.parse_args()
@@ -52,6 +54,7 @@ def main():
     edge_tp, edge_fp, edge_fn = 0, 0, 0
     compliant_orders, order_violations = 0, 0
     image_details = []
+    depth_summary = {'enabled': args.depth_order, 'reordered_images': 0, 'frame_statuses': {}}
     root = Path(args.dataset)
     for order_path in sorted((root / args.split / "grasp_order").glob("*.json")):
         image_path = next((root / args.split / "images").glob(f"{order_path.stem}.*"), None)
@@ -87,6 +90,15 @@ def main():
             risk_inputs, args.uncertain_risk_floor,
         )
         ranked, _ = complete_sequence(objects, predicted, image.shape, uncertainty_risk)
+        depth_report = {'status': 'disabled', 'reordered': False}
+        if args.depth_order:
+            depth, intr, depth_input = load_depth_input(image_path, image.shape)
+            depth_report = depth_evidence(objects, depth, intr, image.shape)
+            ranked = refine_depth_order(ranked, depth_report)
+            depth_report['input'] = depth_input
+            status = depth_report['status']
+            depth_summary['frame_statuses'][status] = depth_summary['frame_statuses'].get(status, 0) + 1
+            depth_summary['reordered_images'] += int(depth_report['reordered'])
         predicted_first = ranked[0].object_id
         gt_closure = transitive_relations(len(objects), gt_direct)
         predicted_set = set(predicted)
@@ -106,6 +118,7 @@ def main():
         if args.details_json:
             image_details.append({
                 "image": str(image_path),
+                "depth_order": depth_report,
                 "safe": is_safe,
                 "predicted_first": predicted_first,
                 "ground_truth_direct": [list(edge) for edge in gt_direct],
@@ -119,6 +132,7 @@ def main():
                 "uncertainty_risk": {str(key): value for key, value in sorted(uncertainty_risk.items())},
                 "pair_decisions": pair_decisions,
             })
+    report["depth_order"] = depth_summary
     report["closed_loop_first_pick_safety"] = safe / max(evaluated, 1)
     report["images_evaluated"] = evaluated
     report["complete_order_compliance"] = compliant_orders / max(evaluated, 1)
