@@ -209,3 +209,5 @@ cd ~/Desktop/garbage-yolo
 門檻是初始工程設定：背景至少 3000 點、物體獨占區至少 80 點且佔框 20%、有效深度至少 70%；
 物體表面 MAD 不超過 8 mm、P90−P10 不超過 25 mm；高度差需超過雙方不確定區間再加 12 mm。
 這些不是相機精度保證，需用獨立的現場 RGB-D 場景驗證，不應為了讓畫面變動而降低門檻。
+
+校正 RGB-D 堆疊範例已附於 `examples/depth_order/`；執行 `git lfs pull` 後，可用 `python test_gui.py --path examples/depth_order` 離線開啟。

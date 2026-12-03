@@ -1,0 +1,13 @@
+{
+  "image": "40b1ee1b_color.png",
+  "depth": "40b1ee1b_depth.npy",
+  "width": 1280,
+  "height": 720,
+  "intrinsics": {
+    "fx": 912.930908203125,
+    "fy": 913.1671142578125,
+    "cx": 643.39697265625,
+    "cy": 376.5000915527344
+  },
+  "depth_unit": "mm (uint16, 0 = invalid, aligned to color)"
+}
