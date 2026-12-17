@@ -238,6 +238,55 @@ def load_labels(txt_path, img_w, img_h):
                 loaded.append(OBBBox(cls_id, cx, cy, w, h, angle_deg))
     return loaded
 
+def fit_inside(b, img_w, img_h):
+    """框超出圖片時，保持角度、把超出的邊往內縮，回傳完全在圖內的矩形（YOLO 不收圖外的點）。
+    舊做法是把四個角各自夾到邊上，矩形會變歪的四邊形，重開再存一次就越跑越偏。"""
+    rad = math.radians(b.angle_deg)
+    ax = (math.cos(rad), math.sin(rad))     # 本地 u 軸（寬）
+    ay = (-math.sin(rad), math.cos(rad))    # 本地 v 軸（高）
+    lo = [-b.w / 2.0, -b.h / 2.0]           # u、v 下界
+    hi = [b.w / 2.0, b.h / 2.0]             # u、v 上界
+    lim = (float(img_w), float(img_h))
+    for _ in range(50):
+        worst = None
+        for su in (0, 1):
+            for sv in (0, 1):
+                u = hi[0] if su else lo[0]
+                v = hi[1] if sv else lo[1]
+                p = (b.cx + u * ax[0] + v * ay[0], b.cy + u * ax[1] + v * ay[1])
+                for k in (0, 1):
+                    over = p[k] - lim[k] if p[k] > lim[k] else (-p[k] if p[k] < 0 else 0.0)
+                    if over <= 1e-6:
+                        continue
+                    sign = 1.0 if p[k] > lim[k] else -1.0   # 要往哪個方向退回
+                    # 縮 u 邊或 v 邊都能把這個角拉回來；挑面積損失小的
+                    best = None
+                    for axis, s, comp in ((0, su, ax[k]), (1, sv, ay[k])):
+                        dirc = comp if s else -comp            # 這條邊往外推時角點在 k 方向的移動
+                        if dirc * sign <= 1e-6:
+                            continue                           # 縮這條邊不會讓角點往回走
+                        d = over / abs(dirc)
+                        span = hi[axis] - lo[axis]
+                        other = hi[1 - axis] - lo[1 - axis]
+                        d = min(d, span - 5.0)                 # 最多縮到 5 px，跟 OBBBox 的下限一樣
+                        if d <= 1e-6:
+                            continue
+                        loss = d * other
+                        if best is None or loss < best[0]:
+                            best = (loss, axis, s, d)
+                    if best and (worst is None or best[0] > worst[0]):
+                        worst = best
+        if worst is None:
+            break
+        _, axis, s, d = worst
+        if s:
+            hi[axis] -= d
+        else:
+            lo[axis] += d
+    du, dv = (lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0
+    return OBBBox(b.cls_id, b.cx + du * ax[0] + dv * ay[0], b.cy + du * ax[1] + dv * ay[1],
+                  hi[0] - lo[0], hi[1] - lo[1], b.angle_deg)
+
 def save_labels(txt_path, img_w, img_h):
     save_relations(order_path_for(txt_path))
     if len(boxes) == 0:
@@ -245,10 +294,12 @@ def save_labels(txt_path, img_w, img_h):
             os.remove(txt_path)
         return
 
+    for i, b in enumerate(boxes):          # 存之前先收進圖內，畫面上的框也跟著更新，存幾次都一樣
+        boxes[i] = fit_inside(b, img_w, img_h)
     with open(txt_path, "w") as f:
         for b in boxes:
             corners = b.get_corners()
-            # Normalize 4 corners coordinates
+            # Normalize 4 corners coordinates（fit_inside 後只剩浮點誤差，夾一下保險）
             norm_pts = []
             for px, py in corners:
                 nx = max(0.0, min(1.0, px / float(img_w)))
